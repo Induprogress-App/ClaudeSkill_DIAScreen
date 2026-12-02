@@ -34,7 +34,7 @@ Uzycie: patrz USAGE (python dpa_tool.py bez argumentow)
 Sekcje pliku (znaczniki "# ----"; szukac grep "^# ----", czytac tylko potrzebny zakres):
   kontener, tresc <-> tekst, komendy (decode/encode/verify), przegladanie (screens/list/show/find),
   edycja elementow (set/add), obrazy i uklad (pictures/picture-*/remove/lower), ekrany, projekty, slownik (add-screen/new/params), dane z instalacji
-  DIAScreen (info/lua-api), porownanie projektow (diff), USAGE + main
+  DIAScreen (info/lua-api), porownanie projektow (diff), tagi ([Tag]/[DIATag]: tags/tag-*/diatag-*), alarmy ([Alarm]: alarms/alarm-*), USAGE + main
 """
 import base64
 import json
@@ -969,8 +969,9 @@ def resolve_type(spec):
 BIT_WORD_TYPES = {(2, 1), (1, 5)}  # typ danych (MemLen) bit/slowo wynika z adresu
 
 
-def _memlen_for(ttype, given, lines):
-    """MemLen pasujacy do adresu wewnetrznego: $N.b -> 0 (bit), $N -> 1 (Word, jesli wzorzec mial bit)."""
+def _memlen_for(ttype, given, lines, tags=None):
+    """MemLen pasujacy do adresu wewnetrznego: $N.b -> 0 (bit), $N -> 1 (Word, jesli wzorzec mial bit);
+    tag wewnetrzny (nazwa z [Tag]) - wg typu tagu."""
     if ttype not in BIT_WORD_TYPES:
         return None
     addr = given.get("ReadVar") or given.get("WriteVar") or ""
@@ -979,6 +980,8 @@ def _memlen_for(ttype, given, lines):
         return "0"
     if re.match(r"^\$\d+$", addr) and cur == "0":
         return "1"
+    if tags and addr in tags:
+        return "0" if tags[addr] == 0 else ("1" if cur == "0" else None)
     if addr and not addr.startswith("$") and addr != "None":
         print("UWAGA: sprawdz MemLen (0 = bit, 1 = Word) dla adresu", addr)
     return None
@@ -1129,7 +1132,7 @@ def cmd_add(proj, screen, source, assigns, src_proj=None, state=None, lang=0, fo
     auto = [("nPartsID", str(new_id)), ("wDescTextLen0", "%s_%03d" % (base, _max_desc_number(screens) + 1))] + auto
     if project_languages(proj) > 1:
         auto.append(("wDescTextLen1", auto[1][1]))
-    mem = _memlen_for(ttype, dict(given), lines)
+    mem = _memlen_for(ttype, dict(given), lines, tag_types(proj))
     if mem is not None and "MemLen" not in keys:
         auto.append(("MemLen", mem))
     gid = dict(given).get("GoToScreenID")
@@ -1182,9 +1185,10 @@ def _read_picture_block(proj):
         raise SystemExit("Nieznany zapis bloku [Picture]")
     if lines[a + 1] == "Size=0" and all(l == "" for l in hexl):
         return lines, a, b, b""  # pusty blok (nowy projekt): za Size=0 jest jedna pusta linia
-    if any(not l.startswith("@@hex ") for l in hexl):
+    # linie danych bez @@hex (np. sam "\t\t" miedzy CRLF) decode zostawia jako tekst - to surowe bajty
+    if any(not l.startswith("@@hex ") and any(ord(c) > 255 for c in l) for l in hexl):
         raise SystemExit("Nieznany zapis bloku [Picture]")
-    blob = b"\r\n".join(bytes.fromhex(l[6:]) for l in hexl)
+    blob = b"\r\n".join(bytes.fromhex(l[6:]) if l.startswith("@@hex ") else l.encode("latin-1") for l in hexl)
     if int(lines[a + 1][5:]) != len(blob):
         raise SystemExit("Blok [Picture]: Size nie zgadza sie z dlugoscia danych")
     return lines, a, b, blob
@@ -1694,6 +1698,15 @@ def cmd_info(proj):
     lua = os.path.join(proj, LUA_DIR)
     if os.path.isdir(lua):
         print("Lua:", ", ".join(f for f in sorted(os.listdir(lua)) if f.endswith(".lua")))
+    try:
+        recs = Tags(lines).recs
+        dia = _dia_info(lines) or {}
+        print("Tagi: wewnetrzne %d | DIA: %s" % (len(recs), "lacze %s, wezlow %d" % (
+            dia.get("DIATagLinkName"), _dia_stats(dia["xml"])[0]) if "xml" in dia else "brak"))
+        for m in _netplc_problems(proj):
+            print("UWAGA NETPLC:", m)
+    except (SystemExit, ValueError, struct.error):
+        pass
 
 
 def cmd_lua_api(pattern=None, full=False):
@@ -1924,6 +1937,884 @@ def _write_diff_project(proj_b, screens_b, kept, out):
         encode(d, out)
 
 
+# ---------------------------------------------------------------- tagi: [Tag] (wewnetrzne) i [DIATag] (sterownik)
+
+TAG_ADDR = re.compile(r"^\$(M?)(\d+)(?:\.(\d+))?$")
+# adres PLC na lączu: {Lacze}stacja@Urzadzenie[.bit], np. {Rp120}1@M0, {Rp120}1@D1000, {Rp120}1@D1020 (DINT)
+TAG_ADDR_LINK = re.compile(r"^\{([A-Za-z0-9_]+)\}(\d+)@([A-Za-z]+)(\d+)(?:\.(\d+))?$")
+LINK_BIT_DEVICES = ("M", "X", "Y", "S", "SM")
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def _read_proj_lines(proj):
+    return _read_text(os.path.join(proj, "project.txt")).split("\n")
+
+
+def _write_proj_lines(proj, lines):
+    _write(os.path.join(proj, "project.txt"), "\n".join(lines).encode("utf-8"))
+
+
+def _parse_tag_records(raws):
+    """Linie rekordow (surowe bajty) -> [(nazwa, adres, komentarz, typ, bajty rekordu)].
+    Rekord = uint32 dlugosc + nazwa, uint32 + adres, uint32 + komentarz (cp1250), uint32 typ (0 bit, 1 slowo);
+    rekordy rozdziela CRLF (to granice linii @@hex)."""
+    blob = b"\r\n".join(raws)
+    out, p = [], 0
+
+    def rd():
+        nonlocal p
+        (n,) = struct.unpack_from("<I", blob, p)
+        v = blob[p + 4:p + 4 + n]
+        if len(v) != n:
+            raise SystemExit("Blok [Tag]: uciety rekord")
+        p += 4 + n
+        return v.decode("cp1250", "replace")
+
+    while p < len(blob):
+        start = p
+        name, addr, com = rd(), rd(), rd()
+        (typ,) = struct.unpack_from("<I", blob, p)
+        p += 4
+        out.append((name, addr, com, typ, blob[start:p]))
+        if p < len(blob):
+            if blob[p:p + 2] != b"\r\n":
+                raise SystemExit("Blok [Tag]: brak CRLF miedzy rekordami (pozycja %d)" % p)
+            p += 2
+    return out
+
+
+def _tag_section(lines):
+    """(indeks [Tag], indeks pierwszej linii po bloku, rekordy). Blok = TagLinkCount=0 albo
+    TagLinkCount=1 + LinkSize=<suma(dlugosc rekordu + 2)> + linie @@hex (jedna linia = jeden rekord)."""
+    if "[Tag]" not in lines:
+        raise SystemExit("Projekt nie ma sekcji [Tag]")
+    a = lines.index("[Tag]")
+    if not lines[a + 1].startswith("TagLinkCount="):
+        raise SystemExit("Nieznany zapis bloku [Tag]")
+    n = int(lines[a + 1][13:])
+    if n == 0:
+        return a, a + 2, []
+    if n != 1 or not lines[a + 2].startswith("LinkSize="):
+        raise SystemExit("Blok [Tag]: obslugiwane TagLinkCount=0/1 + LinkSize (jest %d)" % n)
+    d = a + 3
+    while d < len(lines) and lines[d].startswith("@@hex "):
+        d += 1
+    recs = _parse_tag_records([bytes.fromhex(l[6:]) for l in lines[a + 3:d]])
+    size = int(lines[a + 2][9:])
+    if size != sum(len(r[4]) + 2 for r in recs):
+        raise SystemExit("Blok [Tag]: LinkSize=%d nie zgadza sie z rekordami (%d)" % (
+            size, sum(len(r[4]) + 2 for r in recs)))
+    return a, d, recs
+
+
+def _tag_raw(name, addr, comment, typ):
+    out = b""
+    for s in (name, addr, comment):
+        try:
+            b = s.encode("cp1250")
+        except UnicodeEncodeError:
+            raise SystemExit("Tekst ma znaki spoza cp1250: %s" % s)
+        out += struct.pack("<I", len(b)) + b
+    return out + struct.pack("<I", typ)
+
+
+TAGPLUS_ROOT = "Internal Memory"
+
+
+def _project_version(lines):
+    for l in lines:
+        m = re.match(r"^Version=(\d+)\.(\d+)", l)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        if l.startswith(SCREEN_FILE_REF):
+            break
+    return 0, 0
+
+
+def _plus_nodes(blk):
+    """Linie bloku [TagPlusNodes] -> wezly {lines, kv, parent_ref}. Wezel zaczyna sie od Name=; Parent = numer
+    wezla (od 1, wg kolejnosci), 0 = korzen."""
+    nodes = []
+    for l in blk:
+        if l.startswith("Name="):
+            nodes.append({"lines": [l]})
+        elif nodes:
+            nodes[-1]["lines"].append(l)
+    for n in nodes:
+        n["kv"] = dict(kv for kv in map(_kv, n["lines"]) if kv)
+    for n in nodes:
+        par = int(n["kv"].get("Parent", 0))
+        n["parent_ref"] = nodes[par - 1] if par else None
+    return nodes
+
+
+def _plus_emit(nodes):
+    ids = {id(n): i + 1 for i, n in enumerate(nodes)}
+    out = []
+    for n in nodes:
+        pid = ids[id(n["parent_ref"])] if n["parent_ref"] is not None else 0
+        out += ["Parent=%d" % pid if l.startswith("Parent=") else l for l in n["lines"]]
+    return out
+
+
+def _ascii_text(text):
+    t = text.translate(str.maketrans("\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c\u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b",
+                                     "acelnoszzACELNOSZZ"))
+    return re.sub(r"[\r\n=]+", " ", t.encode("ascii", "replace").decode("ascii"))
+
+
+class Tags:
+    """Tagi wewnetrzne projektu. Dwa formaty zapisu:
+    'plus'   - blok tekstowy [TagPlusNodes]...[TagPlusNodesEnd] (DIAScreen 6.8+; drzewo wezlow, korzen
+               'Internal Memory'), a w [Tag] zostaje TagLinkCount=0;
+    'legacy' - binarny [Tag] (TagLinkCount=1, LinkSize, rekordy @@hex; DIAScreen <= 6.5).
+    recs: lista slownikow name, addr, comment, kind (0 bit, 1 slowo)."""
+
+    def __init__(self, lines, fmt=None):
+        self.lines = lines
+        self.a, self.legacy_end, legacy = _tag_section(lines)
+        self.p = lines.index("[TagPlusNodes]") if "[TagPlusNodes]" in lines else None
+        if fmt is None:
+            fmt = "plus" if self.p is not None else "legacy" if legacy else (
+                "plus" if _project_version(lines) >= (6, 8) else "legacy")
+        if fmt not in ("plus", "legacy"):
+            raise SystemExit("--format=plus albo legacy")
+        self.fmt, self.legacy_count = fmt, len(legacy)
+        self.nodes, self.root = [], None
+        if fmt == "legacy":
+            self.recs = [{"name": r[0], "addr": r[1], "comment": r[2], "kind": r[3], "raw": r[4]} for r in legacy]
+            return
+        if self.p is not None:
+            e = lines.index("[TagPlusNodesEnd]", self.p)
+            self.nodes = _plus_nodes(lines[self.p + 1:e])
+            self.root = next((n for n in self.nodes if n["parent_ref"] is None
+                              and n["kv"].get("Name") == TAGPLUS_ROOT), None)
+        self.recs = [{"name": n["kv"].get("Name", ""), "addr": n["kv"].get("Addr", ""),
+                      "comment": n["kv"].get("Desc", ""), "kind": 0 if n["kv"].get("DataType") == "BOOL" else 2 if n["kv"].get("DataType") == "DINT" else 1,
+                      "node": n} for n in self.nodes if n["kv"].get("Type") == "1"]
+
+    def add(self, name, addr, comment, kind):
+        rec = {"name": name, "addr": addr, "comment": comment, "kind": kind}
+        if self.fmt == "legacy":
+            rec["raw"] = _tag_raw(name, addr, comment, kind)
+        else:
+            if self.root is None:
+                self.root = {"lines": ["Name=" + TAGPLUS_ROOT, "Type=0", "Parent=0"], "parent_ref": None,
+                             "kv": {"Name": TAGPLUS_ROOT, "Type": "0"}}
+                self.nodes.insert(0, self.root)
+            rec["node"] = {"lines": ["Name=" + name, "Type=1", "DataType=" + ("BOOL" if kind == 0 else "DINT" if kind == 2 else "INT"),
+                                     "StrLen=2", "Addr=" + addr, "Desc=" + _ascii_text(comment),
+                                     "ArrayDimensions=0", "Parent=1"],
+                           "kv": {"Name": name, "Type": "1", "Addr": addr}, "parent_ref": self.root}
+            self.nodes.append(rec["node"])
+        self.recs.append(rec)
+
+    def remove(self, rec):
+        self.recs.remove(rec)
+        if self.fmt == "plus":
+            self.nodes.remove(rec["node"])
+
+    def save(self, proj):
+        lines = self.lines
+        if self.fmt == "legacy":
+            new = ["TagLinkCount=0"]
+            if self.recs:
+                new = ["TagLinkCount=1", "LinkSize=%d" % sum(len(r["raw"]) + 2 for r in self.recs)] + [
+                    "@@hex " + r["raw"].hex() for r in self.recs]
+            lines[self.a + 1:self.legacy_end] = new
+        else:
+            block = ["[TagPlusNodes]"] + _plus_emit(self.nodes) + ["[TagPlusNodesEnd]"]
+            if self.p is not None:
+                lines[self.p:lines.index("[TagPlusNodesEnd]", self.p) + 1] = block
+            else:
+                lines[self.legacy_end:self.legacy_end] = block
+        _write_proj_lines(proj, lines)
+
+    def find(self, name):
+        return next((r for r in self.recs if r["name"] == name), None) or next(
+            (r for r in self.recs if r["name"].lower() == name.lower()), None)
+
+
+def _tag_kind(addr, word=False):
+    """Typ tagu (0 bit, 1 slowo) wynika z adresu: $N.b / $MN.b = bit, $N / $MN = slowo."""
+    ml = TAG_ADDR_LINK.match(addr)
+    if ml:  # adres sterownika na innym lączu
+        bit = ml.group(3).upper() in LINK_BIT_DEVICES or ml.group(5) is not None
+        if bit and word:
+            raise SystemExit("Adres bitowy %s nie moze byc slowem (--word)" % addr)
+        if ml.group(5) is not None and int(ml.group(5)) > 15:
+            raise SystemExit("Numer bitu powyzej 15: %s" % addr)
+        return 0 if bit else (2 if word == 2 else 1)
+    m = TAG_ADDR.match(addr)
+    if not m:
+        raise SystemExit("Zly adres '%s' (np. $40.0 bit, $50 slowo, $M400.6, {Rp120}1@D1000)" % addr)
+    if m.group(3) is None:
+        return 2 if word == 2 else 1
+    if word:
+        raise SystemExit("Adres bitowy %s nie moze byc slowem (--word)" % addr)
+    if int(m.group(3)) > 15:
+        raise SystemExit("Numer bitu powyzej 15: %s" % addr)
+    return 0
+
+
+def _check_tag_name(name):
+    if not name or name != name.strip() or any(c in name for c in "=\r\n\t@{}") or name == "None":
+        raise SystemExit("Zla nazwa tagu '%s' (bez =, @, {}, tabulatorow i spacji na brzegach)" % name)
+
+
+def tag_types(proj):
+    """{nazwa tagu wewnetrznego: typ 0/1} - do dopasowania MemLen elementu."""
+    try:
+        return {r["name"]: r["kind"] for r in Tags(_read_proj_lines(proj)).recs}
+    except (SystemExit, OSError, ValueError, struct.error):
+        return {}
+
+
+def _tag_usage(proj, name):
+    """Liczba uzyc tagu: wartosci kluczy w ekranach (ReadVar=NAZWA ...) i napisy "NAZWA" w programach Lua."""
+    n = 0
+    for s in load_screens(proj):
+        n += sum(1 for l in s.lines if (kv := _kv(l)) and kv[1] == name)
+    lua = os.path.join(proj, LUA_DIR)
+    if os.path.isdir(lua):
+        for f in os.listdir(lua):
+            if f.endswith(".lua"):
+                n += _read_text(os.path.join(lua, f)).count('"%s"' % name)
+    return n
+
+
+def _plain_or_hex(text, enc="cp1250"):
+    """Linia project.txt: zwykla (ASCII, drukowalna) albo @@hex."""
+    b = text.encode(enc, "replace")
+    return text if _printable(b) and not text.startswith("@@") else "@@hex " + b.hex()
+
+
+def _dia_section(lines):
+    if "[DIATag]" not in lines:
+        return None
+    a = lines.index("[DIATag]")
+    return a, next((i for i in range(a + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+
+
+def _dia_info(lines):
+    """Slownik naglowka bloku [DIATag] + 'xml' (bajty XML po CRLF); None bez bloku, {} dla DIATagResource=0."""
+    sec = _dia_section(lines)
+    if not sec:
+        return None
+    blk = lines[sec[0] + 1:sec[1]]
+    info = {}
+    for i, l in enumerate(blk):
+        kv = _kv(l)
+        if kv and kv[0] == "size":
+            info["xml"] = b"\r\n".join(bytes.fromhex(x[6:]) if x.startswith("@@hex ") else x.encode("utf-8")
+                                       for x in blk[i + 1:])
+            info["size"] = int(kv[1])
+            break
+        if kv:
+            info[kv[0]] = kv[1]
+    return info
+
+
+def _dia_stats(xml):
+    text = xml.decode("utf-8-sig", "replace")
+    return (len(re.findall(r"<Node\b[^>]*\bdirectaddress=", text)),
+            len(re.findall(r"<Type(?:Simple|Array|UserDef)\b", text)))
+
+
+def _netplc_problems(proj):
+    """Rozbieznosci miedzy laczami projektu (CommNameN/PLCIPN) a tabela NETPLC w sram_data.db.
+    DIAScreen z niezgodna tabela NETPLC wisi przy kompilacji."""
+    import sqlite3
+    db = os.path.join(proj, SQLITE_NAME)
+    if not os.path.isfile(db):
+        return []
+    p = {}
+    for l in _read_proj_lines(proj):
+        kv = _kv(l)
+        if kv and kv[0] not in p:
+            p[kv[0]] = kv[1]
+    want, n = {}, 0
+    while "ControllerName%d" % n in p:
+        if p.get("PLCIP%d" % n):
+            want[p.get("CommName%d" % n)] = _ip(p["PLCIP%d" % n])
+        n += 1
+    try:
+        con = sqlite3.connect(db)
+        have = {r[0]: _ip(r[1]) for r in con.execute("select LINKName, IP from NETPLC")}
+        con.close()
+    except (sqlite3.Error, ValueError):
+        return []
+    out = []
+    for k, ip in want.items():
+        if k not in have:
+            out.append("lacze %s (%s) nie ma wiersza w NETPLC" % (k, ip))
+        elif have[k] != ip:
+            out.append("lacze %s: IP w projekcie %s, w NETPLC %s" % (k, ip, have[k]))
+    out += ["NETPLC ma lacze %s, ktorego nie ma w projekcie" % k for k in have if k not in want]
+    return out
+
+
+def cmd_tags(proj, flt=None):
+    lines = _read_proj_lines(proj)
+    tg = Tags(lines)
+    recs = tg.recs
+    bits = sum(1 for r in recs if r["kind"] == 0)
+    print("Tagi wewnetrzne: %d (bity %d, slowa %d) | format %s" % (
+        len(recs), bits, len(recs) - bits,
+        "plus ([TagPlusNodes], DIAScreen 6.8+)" if tg.fmt == "plus" else "legacy ([Tag] binarny, DIAScreen <= 6.5)"))
+    if tg.fmt == "plus" and tg.legacy_count:
+        print("UWAGA: w [Tag] zostalo %d rekordow starego formatu (DIAScreen 6.8+ ich nie czyta)" % tg.legacy_count)
+    shown = [r for r in recs if not flt or flt.lower() in (r["name"] + " " + r["addr"] + " " + r["comment"]).lower()]
+    for r in shown:
+        print("%-34s %-10s %-5s %s" % (r["name"], r["addr"], "bit" if r["kind"] == 0 else "slowo", _short(r["comment"], 70)))
+    if flt:
+        print("(filtr '%s': %d z %d)" % (flt, len(shown), len(recs)))
+    info = _dia_info(lines)
+    if not info or "xml" not in info:
+        print("Tagi DIA (sterownik): brak (DIATagResource=%s)" % (info or {}).get("DIATagResource", "?"))
+    else:
+        nodes, types = _dia_stats(info["xml"])
+        print("Tagi DIA: lacze %s (urzadzenie %s, projekt %s, stacja %s) | wezlow z adresem %d, typow %d | XML %d B | %s" % (
+            info.get("DIATagLinkName"), info.get("DIATagDevName"), info.get("DiaTagProjectName"),
+            info.get("DIATagStationNr"), nodes, types, info["size"], info.get("DiaTagXmlPath")))
+        print("  uzycie: ReadVar=DIA_TAG@{%s}1.Default_Tag_Table.<zmienna>[.pole]" % info.get("DIATagLinkName"))
+    for m in _netplc_problems(proj):
+        print("UWAGA NETPLC:", m)
+
+
+def _check_new_tag(tg, name, addr, force=False):
+    for r in tg.recs:
+        if r["name"].lower() == name.lower():
+            raise SystemExit("Tag o nazwie %s juz istnieje (%s)" % (r["name"], r["addr"]))
+        if r["addr"].lower() == addr.lower() and not force:
+            raise SystemExit("Adres %s ma juz tag %s (--force pozwala na drugi tag pod tym samym adresem)" % (
+                addr, r["name"]))
+
+
+def cmd_tag_add(proj, name, addr, word=False, comment="", force=False, fmt=None):
+    _check_tag_name(name)
+    kind = _tag_kind(addr, word)
+    tg = Tags(_read_proj_lines(proj), fmt)
+    _check_new_tag(tg, name, addr, force)
+    tg.add(name, addr, comment, kind)
+    tg.save(proj)
+    print("Dodano tag %s = %s (%s, format %s); tagow: %d" % (
+        name, addr, "bit" if kind == 0 else "slowo", tg.fmt, len(tg.recs)))
+
+
+def cmd_tag_remove(proj, name):
+    tg = Tags(_read_proj_lines(proj))
+    rec = tg.find(name)
+    if not rec:
+        raise SystemExit("Brak tagu %s (lista: tags KAT)" % name)
+    used = _tag_usage(proj, rec["name"])
+    tg.remove(rec)
+    tg.save(proj)
+    print("Usunieto tag %s (%s); tagow: %d" % (rec["name"], rec["addr"], len(tg.recs)))
+    if used:
+        print("UWAGA: tag byl uzyty %d razy w ekranach/Lua - kompilacja zglosi blad adresu" % used)
+
+
+def cmd_tag_import(proj, path, skip_existing=False, fmt=None):
+    """CSV (separator ;): Nazwa;Adres;Typ;Komentarz. Typ: bit/slowo/0/1 albo pusty (z adresu). Wszystko albo nic."""
+    import csv
+    import io
+    raw = open(path, "rb").read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1250")
+    tg = Tags(_read_proj_lines(proj), fmt)
+    names = {r["name"].lower() for r in tg.recs}
+    addrs = {r["addr"].lower() for r in tg.recs}
+    new, errors, skipped = [], [], 0
+    for n, row in enumerate(csv.reader(io.StringIO(text), delimiter=";"), 1):
+        row = [c.strip() for c in row]
+        if not any(row) or (n == 1 and row[0].lower() in ("nazwa", "name")):
+            continue
+        row += [""] * (4 - len(row))
+        name, addr, typ, com = row[:4]
+        try:
+            _check_tag_name(name)
+            kind = _tag_kind(addr, 2 if typ.lower() in ("2", "dint", "dword") else typ.lower() in ("1", "slowo", "word"))
+            if typ.lower() in ("0", "bit") and kind != 0:
+                raise SystemExit("typ bit, a adres %s jest slowem" % addr)
+            if name.lower() in names:
+                if skip_existing:
+                    skipped += 1
+                    continue
+                raise SystemExit("tag %s juz istnieje" % name)
+            if addr.lower() in addrs:
+                raise SystemExit("adres %s juz zajety" % addr)
+            new.append((name, addr, com, kind))
+            names.add(name.lower())
+            addrs.add(addr.lower())
+        except SystemExit as e:
+            errors.append("linia %d (%s): %s" % (n, name, e))
+    if errors:
+        raise SystemExit("Import przerwany, nic nie zapisano:\n  " + "\n  ".join(errors[:30]) +
+                         ("\n  ... (%d bledow)" % len(errors) if len(errors) > 30 else ""))
+    for t in new:
+        tg.add(*t)
+    tg.save(proj)
+    print("Zaimportowano %d tagow (pominieto istniejace: %d); tagow: %d (format %s)" % (
+        len(new), skipped, len(tg.recs), tg.fmt))
+
+
+def _filetime_parts(path):
+    ft = os.stat(path).st_mtime_ns // 100 + 116444736000000000  # dokladnie (float gubi 100 ns - DIAScreen wykrywal zmiane XML)
+
+    def signed(v):
+        return v - (1 << 32) if v >= 1 << 31 else v
+    return signed(ft >> 32), signed(ft & 0xFFFFFFFF)
+
+
+def cmd_diatag_set(proj, xml_path, link, project=None):
+    """Wstawia/zastepuje blok [DIATag] plikiem XML Symbolconfiguration. Obslugiwane jedno lacze DIA."""
+    import xml.etree.ElementTree as ET
+    xml_path = os.path.abspath(xml_path)
+    raw = open(xml_path, "rb").read()
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        raise SystemExit("Zly XML: %s" % e)
+    if root.tag != "Symbolconfiguration":
+        raise SystemExit("To nie jest Symbolconfiguration (korzen: %s)" % root.tag)
+    pi = root.find("Header/ProjectInfo")
+    dev = pi.get("devicename", "PLC") if pi is not None else "PLC"
+    pname = project or (pi.get("name") if pi is not None else None) or "Project"
+    dtype = (pi.get("devType") if pi is not None else None) or "1"
+    text = raw.decode("utf-8-sig")
+    xl = text.splitlines()
+    while xl and not xl[-1].strip():
+        xl.pop()
+    if not xl[0].startswith("<?xml"):
+        xl.insert(0, '<?xml version="1.0" encoding="utf-8" standalone="yes"?>')
+    bl = [l.encode("utf-8") for l in xl]
+    bl[0] = UTF8_BOM + bl[0]
+    xml_lines = ["@@hex " + b.hex() if (i == 0 or not _printable(b) or b.startswith(b"@@")) else b.decode("ascii")
+                 for i, b in enumerate(bl)]
+    h, l = _filetime_parts(xml_path)
+    lines = _read_proj_lines(proj)
+    sec = _dia_section(lines)
+    if not sec:
+        raise SystemExit("Projekt nie ma sekcji [DIATag]")
+    old = _dia_info(lines) or {}
+    if old.get("DIATagLinkName") and old["DIATagLinkName"] != link:
+        print("UWAGA: zastepuje blok lacza %s (obslugiwane jedno lacze DIA)" % old["DIATagLinkName"])
+    names = [kv[1] for kv in map(_kv, lines) if kv and re.match(r"CommName\d+$", kv[0])]
+    if link not in names:
+        print("UWAGA: projekt nie ma lacza %s (lacza: %s)" % (link, ", ".join(names) or "brak"))
+    block = ["[DIATag]", "DIATagResource=2", "DIATagDevName=" + dev, "DIATagLinkName=" + link,
+             "DIATagStationNr=-1", "DiaTagXmlPath=" + _plain_or_hex(xml_path),
+             "DiaTagProjectName=" + _plain_or_hex(pname), "DIATagDevType=" + dtype,
+             "DIATagXmlLastTimeStampH=%d" % h, "DIATagXmlLastTimeStampL=%d" % l,
+             "size=%d" % len(b"\r\n".join(bl))] + xml_lines
+    lines[sec[0]:sec[1]] = block
+    _write_proj_lines(proj, lines)
+    nodes, types = _dia_stats(raw)
+    print("[DIATag]: lacze %s, urzadzenie %s, projekt %s, wezlow %d, typow %d, XML %d B" % (
+        link, dev, pname, nodes, types, len(b"\r\n".join(bl))))
+    print("Uzycie w elemencie: ReadVar=DIA_TAG@{%s}1.Default_Tag_Table.<zmienna>" % link)
+    for m in _netplc_problems(proj):
+        print("UWAGA NETPLC:", m)
+
+
+def cmd_diatag_remove(proj):
+    lines = _read_proj_lines(proj)
+    sec = _dia_section(lines)
+    if not sec:
+        raise SystemExit("Projekt nie ma sekcji [DIATag]")
+    lines[sec[0]:sec[1]] = ["[DIATag]", "DIATagResource=0"]
+    _write_proj_lines(proj, lines)
+    print("Usunieto tagi DIA ([DIATag] = DIATagResource=0)")
+
+
+# ---- generator XML Symbolconfiguration ze zrodel ST (GVL_*.st z adresem w komentarzu, DUT/ENUM z *.st)
+
+ST_SIMPLE = {"BOOL": 2, "INT": 2, "UINT": 2, "WORD": 2, "DINT": 4, "UDINT": 4, "DWORD": 4, "REAL": 4}
+ST_BASE_ORDER = ["INT", "REAL", "BOOL", "WORD", "DINT", "TIMER", "DWORD", "UINT", "UDINT"]  # kolejnosc jak we wzorcu
+ST_TIMER_TYPES = {"FBTMR", "TIMER"}
+ST_ADDR = re.compile(r"\(\*\s*([MDWT])(\d+(?:\.\d+)?)\b")
+ST_VAR = re.compile(r"^\s*(\w+)\s*:\s*([^;]*?)\s*;(.*)$")
+ST_ARRAY = re.compile(r"^ARRAY\s*\[\s*(-?\d+)\s*\.\.\s*(-?\d+)\s*\]\s*OF\s+(\w+)$", re.I)
+
+
+def _st_strip(text):
+    return re.sub(r"//[^\n]*", " ", re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S))
+
+
+def _st_ref(spec):
+    """Tekst typu -> ('array', lo, hi, baza) albo ('name', nazwa)."""
+    spec = re.sub(r"\s+", " ", spec.split(":=")[0]).strip()
+    m = ST_ARRAY.match(spec)
+    if m:
+        return ("array", int(m.group(1)), int(m.group(2)), _st_norm(m.group(3)))
+    return ("name", _st_norm(spec))
+
+
+def _st_norm(name):
+    return name.upper() if name.upper() in ST_SIMPLE or name.upper() == "TIMER" else name
+
+
+def _st_parse_types(text, types):
+    t = _st_strip(text)
+    for m in re.finditer(r"\bTYPE\s+(\w+)\s*:\s*(.*?)\bEND_TYPE", t, re.S | re.I):
+        name, body = m.group(1), m.group(2).strip()
+        sm = re.match(r"STRUCT\b(.*)\bEND_STRUCT\s*;?\s*$", body, re.S | re.I)
+        em = re.match(r"\((.*)\)\s*;?\s*$", body, re.S)
+        if sm:
+            members = []
+            for decl in sm.group(1).split(";"):
+                left = decl.split(":=")[0]
+                if ":" not in left:
+                    continue
+                names, _, typ = left.partition(":")
+                for n in names.split(","):
+                    members.append((n.strip(), _st_ref(typ)))
+            types[name] = {"kind": "struct", "members": members}
+        elif em:
+            vals, cur = [], -1
+            for item in em.group(1).split(","):
+                if not item.strip():
+                    continue
+                n, _, v = item.partition(":=")
+                cur = int(v.strip().replace("16#", "0x"), 0) if v.strip() else cur + 1
+                vals.append((n.strip(), cur))
+            types[name] = {"kind": "enum", "values": vals}
+        else:
+            raise SystemExit("Nieobslugiwany typ ST: %s" % name)
+
+
+def _st_size(ref, types, stack=()):
+    if ref[0] == "array":
+        n = ref[2] - ref[1] + 1
+        if ref[3] == "BOOL":  # tablica BOOL jest upakowana bitowo, rozmiar do pelnego slowa
+            return ((n + 7) // 8 + 1) // 2 * 2
+        return n * _st_size(("name", ref[3]), types, stack)
+    name = ref[1]
+    if name in ST_SIMPLE:
+        return ST_SIMPLE[name]
+    if name == "TIMER":
+        return 2
+    t = types.get(name)
+    if not t:
+        raise SystemExit("Nieznany typ ST: %s" % name)
+    if name in stack:
+        raise SystemExit("Rekurencyjny typ: %s" % name)
+    if t["kind"] == "enum":
+        return 2
+    if "size" not in t:
+        off = 0
+        for _, r in t["members"]:
+            off += _st_size(r, types, stack + (name,))
+        t["size"] = off
+    return t["size"]
+
+
+def _st_tname(ref):
+    if ref[0] == "array":
+        return "T_ARRAY__%d__%d__OF_%s" % (ref[1], ref[2], ref[3]) if ref[1] >= 0 else \
+            "T_ARRAY__m%d__%d__OF_%s" % (-ref[1], ref[2], ref[3])
+    return "T_" + ref[1]
+
+
+def _xa(s):
+    return s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+
+
+def gen_symbolconfig(st_dir, project, device="PLC"):
+    files = sorted(f for f in os.listdir(st_dir) if f.lower().endswith(".st"))
+    texts = {f: _read_text(os.path.join(st_dir, f)) for f in files}
+    # tabele zmiennych: GVL_*.st -> Default_Tag_Table; inne pliki VAR_GLOBAL (np. gInputs.st) -> wlasna tabela o nazwie pliku
+    def sheet_of(f):
+        if f.upper().startswith("GVL_"):
+            return "Default_Tag_Table"
+        if re.match(r"\s*VAR_GLOBAL\b", _st_strip(texts[f])):
+            return os.path.splitext(f)[0]
+        return None
+    types = {}
+    for f in files:
+        if sheet_of(f) is None:
+            _st_parse_types(texts[f], types)
+    nodes, timers, seen, skipped, nobody = [], [], {}, [], 0
+    for f in files:
+        sheet = sheet_of(f)
+        if sheet is None:
+            continue
+        inside = False
+        for l in texts[f].split("\n"):
+            if re.match(r"\s*VAR_GLOBAL\b", l):
+                inside = True
+            elif re.match(r"\s*END_VAR\b", l):
+                inside = False
+            m = ST_VAR.match(l) if inside else None
+            if not m:
+                continue
+            name, ref, am = m.group(1), _st_ref(m.group(2)), ST_ADDR.search(m.group(3))
+            if not am:
+                nobody += 1
+                continue
+            letter, num = am.group(1), am.group(2)
+            if name in seen:
+                raise SystemExit("Zmienna %s zdefiniowana w %s i %s" % (name, seen[name], f))
+            seen[name] = f
+            if letter == "T":
+                if ref[0] == "name" and ref[1].upper() in ST_TIMER_TYPES:
+                    timers.append((name, "T_TIMER", "T" + num, sheet))
+                else:
+                    skipped.append("%s (%s, adres T%s)" % (name, ref[-1], num))
+                continue
+            try:
+                _st_size(ref, types)
+            except SystemExit:
+                skipped.append("%s (typ %s)" % (name, ref[-1]))
+                continue
+            nodes.append((name, ref, letter + num, sheet))
+    # typy: uzyte proste, tablice (z pol struktur i zmiennych), struktury, enumy
+    arrays = {}
+    for t in types.values():
+        for _, r in t.get("members", []):
+            if r[0] == "array":
+                arrays[_st_tname(r)] = r
+    for _, r, _, _ in nodes:
+        if r[0] == "array":
+            arrays[_st_tname(r)] = r
+    out = ['<Symbolconfiguration>', '  <Header>',
+           '    <ProjectInfo name="%s" devicename="%s" appname="%s" devType="1" />' % (_xa(project), _xa(device), _xa(device)),
+           '  </Header>', '  <TypeList>']
+    for n in ST_BASE_ORDER:
+        sz = 2 if n == "TIMER" else ST_SIMPLE[n]
+        if n in ("INT", "REAL", "BOOL", "WORD", "DINT", "DWORD") or n == "TIMER" and timers:
+            out.append('    <TypeSimple name="T_%s" iecname="%s" typeclass="%s" size="%d" swapsize="%d" />' % (n, n, n, sz, sz))
+    used = {r[3] for r in arrays.values() if r[3] in ST_SIMPLE}
+    for n in ("UINT", "UDINT"):
+        if n in used or any(r == ("name", n) for t in types.values() for _, r in t.get("members", [])):
+            out.append('    <TypeSimple name="T_%s" iecname="%s" typeclass="%s" size="%d" swapsize="%d" />' % (n, n, n, ST_SIMPLE[n], ST_SIMPLE[n]))
+    for tn, r in arrays.items():
+        sz = _st_size(r, types)
+        out += ['    <TypeArray name="%s" iecname="ARRAY [%d..%d] OF %s" typeclass="Array" basetype="T_%s" size="%d" swapsize="%d">' % (
+            tn, r[1], r[2], r[3], r[3], sz, sz),
+            '      <ArrayDim minrange="%d" maxrange="%d" />' % (r[1], r[2]), '    </TypeArray>']
+    for name, t in types.items():
+        sz = _st_size(("name", name), types)
+        if t["kind"] == "enum":
+            out.append('    <TypeUserDef name="T_%s" iecname="%s" basetype="T_INT" typeclass="Enum" size="2" swapsize="2">' % (name, name))
+            out += ['      <UserDefElement iecname="%s" type="T_%s" enumvalue="%d" />' % (n, name, v) for n, v in t["values"]]
+        else:
+            out.append('    <TypeUserDef name="T_%s" iecname="%s" pouclass="STRUCTURE" typeclass="Userdef" size="%d" swapsize="%d">' % (name, name, sz, sz))
+            off = 0
+            for n, r in t["members"]:
+                out.append('      <UserDefElement iecname="%s" type="%s" vartype="VAR" byteoffset="%d" />' % (n, _st_tname(r), off))
+                off += _st_size(r, types)
+        out.append('    </TypeUserDef>')
+    out += ['  </TypeList>', '  <NodeList>', '    <Node name="%s" nodeflags="NonAccessibleName">' % _xa(device),
+            '      <Node name="Default_Tag_Table" nodeflags="NonAccessibleName">']
+    out += ['        <Node name="%s" type="%s" access="ReadWrite" directaddress="%s" />' % (n, _st_tname(r), a) for n, r, a, sh in nodes if sh == "Default_Tag_Table"]
+    out.append('      </Node>')
+    sheets = []
+    for sh in [x[3] for x in nodes] + [t[3] for t in timers]:
+        if sh != "Default_Tag_Table" and sh not in sheets:
+            sheets.append(sh)
+    for sh in sheets:
+        out.append('      <Node name="%s" nodeflags="NonAccessibleName">' % _xa(sh))
+        out += ['        <Node name="%s" type="%s" access="ReadWrite" directaddress="%s" />' % (n, _st_tname(r), a) for n, r, a, s2 in nodes if s2 == sh]
+        out += ['        <Node name="%s" type="%s" access="ReadWrite" directaddress="%s" />' % t[:3] for t in timers if t[3] == sh]
+        out.append('      </Node>')
+    out += ['      <Node name="%s" nodeflags="NonAccessibleName" />' % n for n in (
+        "CANopen_Tag_Table", "EIP_Produced_Tag_Table", "EIP_Consumed_Tag_Table", "C_Tag_Table", "OPC UA_Tag_Table")]
+    if any(t[3] == "Default_Tag_Table" for t in timers):
+        out.append('      <Node name="Timers" nodeflags="NonAccessibleName">')
+        out += ['        <Node name="%s" type="%s" access="ReadWrite" directaddress="%s" />' % t[:3] for t in timers if t[3] == "Default_Tag_Table"]
+        out.append('      </Node>')
+    out += ['    </Node>', '  </NodeList>', '</Symbolconfiguration>']
+    return out, len(nodes), len(timers), len(types), nobody, skipped
+
+
+def cmd_diatag_gen(st_dir, out_path, project, device="PLC"):
+    if not os.path.isdir(st_dir):
+        raise SystemExit("Brak katalogu zrodel ST: " + st_dir)
+    lines, n, nt, ntypes, nobody, skipped = gen_symbolconfig(st_dir, project or os.path.basename(os.path.abspath(st_dir)), device)
+    with open(out_path, "wb") as f:
+        f.write(UTF8_BOM + "\r\n".join(lines).encode("utf-8"))
+    print("Zapisano %s: %d zmiennych (Default_Tag_Table), %d timerow, %d typow DUT/ENUM; pominieto bez adresu: %d" % (
+        out_path, n, nt, ntypes, nobody))
+    for s in skipped:
+        print("UWAGA pominieto:", s)
+
+
+# ---------------------------------------------------------------- alarmy: sekcja [Alarm]
+ALARM_MAX = 2048
+_ALM_ENABLE = re.compile(r"AlarmEnable(\d{3,4})=(\d+)$")
+_ALM_MSG = re.compile(r"@@u16 wMessageLen(\d{3,4})-(\d{3})=(.*)$")
+WARN_WORDS = ("ostrzezenie", "ostrz", "ostrzezenia", "warning", "warn", "w")
+
+
+def _alarm_sec(lines):
+    if "[Alarm]" not in lines:
+        raise SystemExit("Projekt nie ma sekcji [Alarm]")
+    a = lines.index("[Alarm]")
+    b = a + 1
+    while b < len(lines) and not (lines[b].startswith("[") and lines[b].rstrip().endswith("]")):
+        b += 1
+    return a, b
+
+
+def _alarm_parse(lines, a, b):
+    """-> (linie ustawien bez wpisow alarmow, {nr: {"en": 0/1, "msg": {jezyk: tekst}}})."""
+    head, ent = [], {}
+    for l in lines[a + 1:b]:
+        m = _ALM_ENABLE.match(l)
+        if m:
+            ent.setdefault(int(m.group(1)), {"en": 1, "msg": {}})["en"] = int(m.group(2))
+            continue
+        m = _ALM_MSG.match(l)
+        if m:
+            ent.setdefault(int(m.group(1)), {"en": 1, "msg": {}})["msg"][int(m.group(2))] = json.loads(m.group(3))
+            continue
+        head.append(l)
+    return head, ent
+
+
+def _alarm_emit(ent):
+    out = []
+    for nr in sorted(ent):
+        k = ("%03d" if nr <= 512 else "%04d") % nr  # DIAScreen: 001..512, potem 0513..2048
+        out.append("AlarmEnable%s=%d" % (k, ent[nr]["en"]))
+        for lg in sorted(ent[nr]["msg"]):
+            out.append("@@u16 wMessageLen%s-%03d=%s" % (k, lg, json.dumps(ent[nr]["msg"][lg], ensure_ascii=False)))
+    return out
+
+
+def _alarm_set_key(head, key, value):
+    for i, l in enumerate(head):
+        if l.startswith(key + "="):
+            head[i] = "%s=%s" % (key, value)
+            return
+    head.append("%s=%s" % (key, value))
+
+
+def _alarm_var(lines, spec, link):
+    """ReadAlarmVar: gotowy adres (zawiera @ lub $) albo nazwa zmiennej DIA (+ lacze z [DIATag])."""
+    if "@" in spec or spec.startswith("$"):
+        return spec
+    if not link:
+        link = (_dia_info(lines) or {}).get("DIATagLinkName")
+    if not link:
+        raise SystemExit("Podaj --link=LACZE (projekt nie ma bloku [DIATag])")
+    return "DIA_TAG@{%s}1.Default_Tag_Table.%s" % (link, spec)
+
+
+def _alarm_write(proj, lines, a, b, head, ent):
+    lines[a + 1:b] = head + _alarm_emit(ent)
+    _write_proj_lines(proj, lines)
+
+
+def cmd_alarms(proj):
+    lines = _read_proj_lines(proj)
+    a, b = _alarm_sec(lines)
+    head, ent = _alarm_parse(lines, a, b)
+    cfg = dict(kv for kv in map(_kv, head) if kv)
+    shown = [n for n in sorted(ent) if ent[n]["msg"]]
+    print("[Alarm] ReadAlarmVar=%s (lacze %s) | Hold=%s | AckAllAlarmVar=%s | rekordow historii %s | alarmow z tekstem: %d (wpisow %d)" % (
+        cfg.get("ReadAlarmVar"), cfg.get("ReadAlarmLink"), cfg.get("Hold"), cfg.get("AckAllAlarmVar"),
+        cfg.get("RecordNumber"), len(shown), len(ent)))
+    if cfg.get("ReadAlarmVar") in (None, "None") and shown:
+        print("UWAGA: alarmy zdefiniowane, a ReadAlarmVar=None (alarm-set --read=...)")
+    print("nr   slowo.bit  wl  tekst   (slowo liczone od ReadAlarmVar; nr = slowo*16 + bit + 1)")
+    for n in shown:
+        e = ent[n]
+        print("%4d  %3d.%-2d     %d   %s" % (n, (n - 1) // 16, (n - 1) % 16, e["en"],
+                                           " | ".join(e["msg"][k] for k in sorted(e["msg"]))))
+
+
+def cmd_alarm_set(proj, nr=None, text=None, read=None, link=None, hold=None, ack=None, enable=None):
+    """Ustawienia [Alarm] (--read, --hold, --ack) i/albo jeden alarm: NR TEKST [--enable=0|1]."""
+    lines = _read_proj_lines(proj)
+    a, b = _alarm_sec(lines)
+    head, ent = _alarm_parse(lines, a, b)
+    if read:
+        v = _alarm_var(lines, read, link)
+        _alarm_set_key(head, "ReadAlarmVar", v)
+        print("ReadAlarmVar=" + v)
+    if hold is not None:
+        _alarm_set_key(head, "Hold", "0" if hold in ("0", "") else "1")
+    if ack:
+        _alarm_set_key(head, "AckAllAlarmVar", "None" if ack == "None" else _alarm_var(lines, ack, link))
+    if nr is not None:
+        n = int(nr)
+        if not 1 <= n <= ALARM_MAX:
+            raise SystemExit("Numer alarmu 1..%d" % ALARM_MAX)
+        e = ent.setdefault(n, {"en": 1, "msg": {}})
+        if text is not None:
+            e["msg"][0] = text
+        if enable is not None:
+            e["en"] = 0 if enable == "0" else 1
+        print("Alarm %d (slowo %d, bit %d): %s" % (n, (n - 1) // 16, (n - 1) % 16, e["msg"].get(0, "")))
+    _alarm_write(proj, lines, a, b, head, ent)
+
+
+def cmd_alarm_clear(proj):
+    lines = _read_proj_lines(proj)
+    a, b = _alarm_sec(lines)
+    head, ent = _alarm_parse(lines, a, b)
+    _alarm_write(proj, lines, a, b, head, {})
+    print("Usunieto %d wpisow alarmow" % len(ent))
+
+
+def cmd_alarm_import(proj, path, read=None, link=None, warn_prefix="[OSTRZ] ", keep=False):
+    """CSV (;): Slowo;Bit;Tekst;Kategoria. Slowo = przesuniecie w slowach od ReadAlarmVar (0 = pierwsze),
+    Bit 0..15, Kategoria: alarm (puste) albo ostrzezenie (tekst dostaje prefiks --warn-prefix=).
+    Zastepuje wszystkie definicje (chyba ze --keep). Nieopisane numery 1..2048 maja AlarmEnable=0."""
+    import csv
+    import io
+    raw = open(path, "rb").read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1250")
+    lines = _read_proj_lines(proj)
+    a, b = _alarm_sec(lines)
+    head, old = _alarm_parse(lines, a, b)
+    new, errors = {}, []
+    for n, row in enumerate(csv.reader(io.StringIO(text), delimiter=";"), 1):
+        row = [c.strip() for c in row]
+        if not any(row) or (n == 1 and not row[0].isdigit()):
+            continue
+        row += [""] * (4 - len(row))
+        w, bit, txt, cat = row[:4]
+        try:
+            w, bit = int(w), int(bit)
+            if not 0 <= bit <= 15 or w < 0:
+                raise ValueError("slowo >= 0, bit 0..15")
+            if not txt:
+                raise ValueError("pusty tekst")
+            nr = w * 16 + bit + 1
+            if nr > ALARM_MAX:
+                raise ValueError("numer alarmu %d > %d" % (nr, ALARM_MAX))
+            if nr in new:
+                raise ValueError("duplikat slowo %d bit %d" % (w, bit))
+            warn = cat.lower() in WARN_WORDS
+            if cat and not warn and cat.lower() not in ("alarm", "a"):
+                raise ValueError("kategoria '%s' (alarm / ostrzezenie)" % cat)
+            new[nr] = {"msg": {0: (warn_prefix + txt) if warn else txt}, "warn": warn}
+        except ValueError as e:
+            errors.append("linia %d: %s" % (n, e))
+    if errors:
+        raise SystemExit("Blad CSV (nic nie zapisano):\n  " + "\n  ".join(errors))
+    ent = dict(old) if keep else {}
+    for nr in range(1, ALARM_MAX + 1):
+        ent.setdefault(nr, {"en": 0, "msg": {}})
+    for nr, e in new.items():
+        ent[nr] = {"en": 1, "msg": e["msg"]}
+    if read:
+        _alarm_set_key(head, "ReadAlarmVar", _alarm_var(lines, read, link))
+    _alarm_write(proj, lines, a, b, head, ent)
+    maxw = max(((nr - 1) // 16 for nr in new), default=-1) + 1
+    print("Zaimportowano %d alarmow (w tym ostrzezen %d); potrzebne slowa od ReadAlarmVar: %d" % (
+        len(new), sum(1 for e in new.values() if e["warn"]), maxw))
+
+
 USAGE = """Uzycie (KAT = katalog po decode; przegladanie dziala tez na PROJEKT.dpa):
   files   [FOLDER]                      pliki .dpa w folderze
   new     NOWY.dpa [--name=NAZWA] [--template=PLIK]   nowy projekt z szablonu (+ folder po decode)
@@ -1946,6 +2837,17 @@ USAGE = """Uzycie (KAT = katalog po decode; przegladanie dziala tez na PROJEKT.d
   info    KAT                           panel, lacza, jezyki, ekrany, programy Lua
   lua-api [TEKST] [--full]              funkcje Lua DIAScreen (z instalacji programu)
   diff    STARY NOWY [--out=ROZNICE.dpa] [--all]   zmienione ekrany i elementy (+ projekt z samymi zmianami)
+  tags    KAT [FILTR]                   tagi wewnetrzne (nazwa, adres, typ, komentarz) + info o tagach DIA
+  tag-add KAT NAZWA ADRES [--word] [--comment=TEKST] [--force] [--format=plus|legacy]   tag wewnetrzny ($40.0 bit, $50 slowo, $M400.6)
+  tag-remove KAT NAZWA                  usuwa tag (ostrzega, gdy uzyty w ekranach/Lua)
+  tag-import KAT PLIK.csv [--skip-existing] [--format=plus|legacy]   CSV (;) Nazwa;Adres;Typ;Komentarz - wszystko albo nic
+  diatag-set KAT PLIK.xml --link=LACZE [--project=NAZWA]   blok [DIATag] z XML Symbolconfiguration (jedno lacze)
+  diatag-remove KAT                     usuwa tagi DIA
+  diatag-gen ST_DIR WYJ.xml [--project=NAZWA] [--device=PLC]   XML Symbolconfiguration ze zrodel ST (GVL_*.st + DUT/ENUM)
+  alarms  KAT                           alarmy ([Alarm]): ReadAlarmVar, lista nr / slowo.bit / tekst
+  alarm-import KAT PLIK.csv [--read=ZMIENNA_DIA] [--link=LACZE] [--warn-prefix=TEKST] [--keep]   CSV (;) Slowo;Bit;Tekst;Kategoria(alarm|ostrzezenie)
+  alarm-set KAT [NR TEKST] [--enable=0|1] [--read=ZMIENNA_DIA] [--link=LACZE] [--hold=0|1] [--ack=ZMIENNA_BIT]   jeden alarm / ustawienia
+  alarm-clear KAT                       usuwa definicje alarmow
 KLUCZ: nazwa z pliku albo skrot text, desc, read, write, visible, screen, x, y, w, h, name, base.
 EKRAN = ID, nazwa albo plik ekranu; ELEMENT = nPartsID albo opis; RODZAJ = np. "Numeric Display" albo 5/1."""
 
@@ -1956,7 +2858,8 @@ def main(argv):
     args = [a for a in argv[1:] if not a.startswith("--")]
     flags = dict((a[2:].partition("=")[0], a.partition("=")[2]) for a in argv[1:] if a.startswith("--"))
     need = {"decode": 2, "encode": 2, "verify": 2, "screens": 2, "list": 3, "show": 4, "find": 3,
-            "set": 4, "add": 4, "add-screen": 4, "pictures": 2, "picture-export": 4, "picture-add": 3, "picture-replace": 4, "picture-set": 4, "remove": 4, "lower": 4, "files": 1, "new": 2, "types": 1, "params": 1, "info": 2, "lua-api": 1, "diff": 3}
+            "set": 4, "add": 4, "add-screen": 4, "pictures": 2, "picture-export": 4, "picture-add": 3, "picture-replace": 4, "picture-set": 4, "remove": 4, "lower": 4, "files": 1, "new": 2, "types": 1, "params": 1, "info": 2, "lua-api": 1, "diff": 3,
+            "alarms": 2, "alarm-import": 3, "alarm-set": 2, "alarm-clear": 2, "tags": 2, "tag-add": 4, "tag-remove": 3, "tag-import": 3, "diatag-set": 3, "diatag-remove": 2, "diatag-gen": 3}
     if not args or args[0] not in need or len(args) < need[args[0]]:
         print(USAGE)
         return 2
@@ -2003,6 +2906,34 @@ def main(argv):
         cmd_remove(_project_dir(args[1], False), args[2], args[3])
     elif cmd == "lower":
         cmd_lower(_project_dir(args[1], False), args[2], args[3], "front" in flags)
+    elif cmd == "tags":
+        cmd_tags(_project_dir(args[1]), args[2] if len(args) > 2 else None)
+    elif cmd == "tag-add":
+        cmd_tag_add(_project_dir(args[1], False), args[2], args[3], "word" in flags, flags.get("comment", ""),
+                    "force" in flags, flags.get("format"))
+    elif cmd == "tag-remove":
+        cmd_tag_remove(_project_dir(args[1], False), args[2])
+    elif cmd == "tag-import":
+        cmd_tag_import(_project_dir(args[1], False), args[2], "skip-existing" in flags, flags.get("format"))
+    elif cmd == "diatag-set":
+        if not flags.get("link"):
+            raise SystemExit("Podaj --link=NAZWA_LACZA")
+        cmd_diatag_set(_project_dir(args[1], False), args[2], flags["link"], flags.get("project"))
+    elif cmd == "alarms":
+        cmd_alarms(_project_dir(args[1]))
+    elif cmd == "alarm-import":
+        cmd_alarm_import(_project_dir(args[1], False), args[2], flags.get("read"), flags.get("link"),
+                         flags.get("warn-prefix", "[OSTRZ] "), "keep" in flags)
+    elif cmd == "alarm-set":
+        cmd_alarm_set(_project_dir(args[1], False), args[2] if len(args) > 2 else None,
+                      args[3] if len(args) > 3 else None, flags.get("read"), flags.get("link"),
+                      flags.get("hold"), flags.get("ack"), flags.get("enable"))
+    elif cmd == "alarm-clear":
+        cmd_alarm_clear(_project_dir(args[1], False))
+    elif cmd == "diatag-remove":
+        cmd_diatag_remove(_project_dir(args[1], False))
+    elif cmd == "diatag-gen":
+        cmd_diatag_gen(args[1], args[2], flags.get("project"), flags.get("device") or "PLC")
     elif cmd == "add-screen":
         cmd_add_screen(_project_dir(args[1], False), args[2], args[3], flags.get("base"), "sub" in flags,
                        flags.get("from"), "confirm" in flags, flags.get("size"), flags.get("pos"),
