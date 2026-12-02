@@ -63,7 +63,7 @@ Start-Sleep 15
 $lv = [DC]::Find($main, 1208)
 [void][DC]::PostMessage($main, 0x111, [IntPtr]50067, [IntPtr]::Zero)   # ID_COMPILE
 $last = ""
-for ($i = 0; $i -lt 180; $i++) {
+for ($i = 0; $i -lt 900; $i++) {
   Start-Sleep 2
   $n = [DC]::Count($lv)
   if ($n -gt 3) { $r = [DC]::Read($lv); $last = $r[$r.Count - 1]; if ($last -match "Compilation (successful|failed)") { break } }
