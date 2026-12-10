@@ -46,6 +46,14 @@ public class DC {
   VirtualFreeEx(hp,mem,0,0x8000); return res; }
 }
 "@
+Add-Type @"
+using System;using System.Runtime.InteropServices;
+public class SyncDlg{[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr FindWindow(string c,string t);
+[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr FindWindowEx(IntPtr p,IntPtr a,string c,string t);
+[DllImport("user32.dll")]public static extern IntPtr SendMessage(IntPtr h,int m,IntPtr w,IntPtr l);}
+"@
+# DIADesigner z otwartym projektem PLC: DIAScreen pyta "Tag Automatic Synchronization" i czeka - odpowiedz "No"
+function Skip-SyncDialog { $d = [SyncDlg]::FindWindow("#32770", "Tag Automatic Synchronization"); if ($d -ne [IntPtr]::Zero) { $b = [SyncDlg]::FindWindowEx($d, [IntPtr]::Zero, "Button", "No"); if ($b -ne [IntPtr]::Zero) { [void][SyncDlg]::SendMessage($b, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) } } }
 $dir = $env:DIASCREEN_DIR
 if (-not $dir) { $dir = Get-ChildItem "${env:ProgramFiles(x86)}\Delta Industrial Automation\DIAStudio\DIAScreen*", "$env:ProgramFiles\Delta Industrial Automation\DIAStudio\DIAScreen*" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1 -ExpandProperty FullName }
 $exe = Join-Path $dir "DIAScreen.exe"
@@ -54,17 +62,17 @@ $p = Start-Process $exe -ArgumentList "`"$tmp`"" -WorkingDirectory (Split-Path $
 # czekanie na okno glowne z panelem Output (ID 1208)
 $main = [IntPtr]::Zero
 for ($i = 0; $i -lt 120; $i++) {
-  Start-Sleep 2
+  Start-Sleep 2; Skip-SyncDialog
   foreach ($h in [DC]::Tops($p.Id, "Afx:")) { $t = New-Object Text.StringBuilder 256; [void][DC]::GetWindowText($h, $t, 256); if ($t.ToString() -like "DIAScreen*" -and [DC]::Find($h, 1208) -ne [IntPtr]::Zero) { $main = $h } }
   if ($main -ne [IntPtr]::Zero) { break }
 }
 if ($main -eq [IntPtr]::Zero) { Stop-Process -Id $p.Id -Force; "Nie otwarto okna DIAScreen"; exit 1 }
-Start-Sleep 15
+for ($i = 0; $i -lt 15; $i++) { Start-Sleep 1; Skip-SyncDialog }
 $lv = [DC]::Find($main, 1208)
 [void][DC]::PostMessage($main, 0x111, [IntPtr]50067, [IntPtr]::Zero)   # ID_COMPILE
 $last = ""
 for ($i = 0; $i -lt 900; $i++) {
-  Start-Sleep 2
+  Start-Sleep 2; Skip-SyncDialog
   $n = [DC]::Count($lv)
   if ($n -gt 3) { $r = [DC]::Read($lv); $last = $r[$r.Count - 1]; if ($last -match "Compilation (successful|failed)") { break } }
 }
