@@ -776,7 +776,7 @@ def _set_in(lines, key, value):
             continue
         if l.startswith("@@u16 "):
             # nowa linia w tekscie (podana jako \n) -> CRLF, jak zapisuje DIAScreen
-            value = value.replace("\r\n", "\n").replace("\\n", "\n").replace("\n", "\r\n")
+            value = value.replace("\r\n", "\n").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\n", "\r\n")
             m = re.match(r"wTextLen(\d+)$", key)
             b64 = next((n for n, x in enumerate(lines) if m and x.startswith("Base64TextLen%s=" % m.group(1))), None)
             if b64 is not None:
@@ -990,7 +990,7 @@ def _memlen_for(ttype, given, lines, tags=None):
 def _text_size(text, lines):
     """Przyblizony rozmiar pola Text dla tekstu (DIAScreen nie przelicza go sam po otwarciu)."""
     size = next((int(l[10:]) for l in lines if l.startswith("FontSize0=") and l[10:].isdigit()), 16)
-    rows = text.replace("\\n", "\n").split("\n")
+    rows = text.replace("\\r\\n", "\n").replace("\\n", "\n").split("\n")
     w = int(max(len(r) for r in rows) * size * 0.62) + 8
     h = int(len(rows) * size * 1.3) + 6
     return [("Width", str(w)), ("Height", str(h))]

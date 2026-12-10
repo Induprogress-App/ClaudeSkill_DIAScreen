@@ -53,6 +53,9 @@ Skróty kluczy: `text` (tekst, wszystkie stany), `desc`, `read`, `write`, `visib
 1. **Projekt musi być zamknięty w DIAScreen**, zanim zapiszesz `.dpa`; zapisuj do **nowego pliku**
    (`encode KAT WYJSCIE.dpa`), oryginał nadpisuj tylko za zgodą. `decode` nadpisuje folder – najpierw `files`
    (pokaże „zmiany po decode”).
+   Zanim nadpiszesz oryginał, sprawdź, czy użytkownik nie zapisał go w międzyczasie: `files` / `git status`, a przy zmianie
+   `diff ORYGINAŁ.dpa NOWY.dpa`. Sama automatyczna synchronizacja tagów (DIAScreen przy otwarciu) zmienia tylko znacznik czasu
+   i nazwy obrazów `PicBank…` – takie zmiany można nadpisać; inne – najpierw zacommituj wersję użytkownika i rozłóż ją od nowa.
 2. `add RODZAJ` sam nadaje `nPartsID`, opis i łącza adresów (`…Link=1`); wzorzec bierze z elementu tego rodzaju
    w projekcie (bez jego adresów i tekstów), a gdy go brak – ze skilla. Brak wymaganych parametrów = błąd
    z listą (`--force` pomija). Wersje językowe dopasowuje do projektu.
@@ -60,8 +63,7 @@ Skróty kluczy: `text` (tekst, wszystkie stany), `desc`, `read`, `write`, `visib
    (sprawdź `find KAT @` albo `list`), np. `LACZE@Application.GVL.Zmienna` lub `{LACZE}0@Application.…`.
 4. Multistate: `--states=N` (przy `add` i `set`) ustawia liczbę stanów, tekst stanu: `set … text="…" --state=N`.
    Typ danych `MemLen` musi pasować do adresu (0 = bit `$N.b`, 1 = Word `$N`) – `add` ustawia go sam dla
-   adresów `$`; dla zmiennych sterownika sprawdź. Nowa linia w tekście: `
-`.
+   adresów `$`; dla zmiennych sterownika sprawdź. Nowa linia w tekście: `\n` albo `\r\n` (znaki `\` + litera).
    Wygląd (sprawdzone): `Style=3` = Invisible (Multistate), `Style=32768` = przezroczysty Text,
    **obraz z przezroczystym tłem** (PNG z kanałem alfa, np. ikona/przycisk z grafiki): `Style=32771`
    (= 32768 + 3) – samo `Style=3` (`picture-set --invisible`) zostawia tło obrazu nieprzezroczyste;
@@ -97,6 +99,10 @@ Skróty kluczy: `text` (tekst, wszystkie stany), `desc`, `read`, `write`, `visib
    alarmów (`[Alarm]`: `ReadAlarmVar` + `AlarmEnableNNN`); receptury rozszerzone – `ReadEnRecipeVar`;
    „Incorrect element position” – element wystaje poza ekran. W `params` „(?)” = znaczenie przypuszczalne;
    gdy użytkownik je potwierdzi, zaproponuj poprawkę słownika.
+   **DIADesigner z otwartym projektem PLC:** DIAScreen przy otwarciu projektu pokazuje okno „Tag Automatic Synchronization”
+   i czeka – `kompiluj.ps1` odpowiada w nim sam „No”. **`PictureCoordX/Y` poza prostokątem elementu** = DIAScreen zamyka się
+   w trakcie kompilacji i nie zostawia wyniku (brak pliku, brak „Compilation …”) – sprawdź współrzędne obrazów zmienionych
+   elementów (`show … | Picture`). Nie zamykaj procesów DIAScreen po nazwie – użytkownik może mieć otwarte własne okno.
 9. Klawiatury własne: ekran z `IsKeypadScreen=1` (`set KAT EKRAN - IsKeypadScreen=1`), klawisze `add … "Keypad Key" ASCIIValue0=<kod>`
    (Enter 13, CLR 24, ESC 27, DEL 127); pole wartości i Min/Max (15/5, 15/6) oraz wzory gotowych klawiatur –
    `FORMAT_DPA.md` (biblioteki DIAScreen `Library\*.bin` = XOR 0xAA). Pole wpisu: `UseCustKeypad=1 KeypadScreenID=N` 🔶.
@@ -108,17 +114,22 @@ Skróty kluczy: `text` (tekst, wszystkie stany), `desc`, `read`, `write`, `visib
    w bloku: `FORMAT_DPA.md`. Przed zapisem projektu zamknij DIAScreen – zapis z otwartego okna nadpisze zmiany.
 11. Tagi (szczegóły i ograniczenia: `FORMAT_DPA.md`, sekcja „Tagi”). Element używa tagu po nazwie: `read=NAZWA` (`MemLen` dobiera `add`
    wg typu tagu). Tag wewnętrzny: `tag-add KAT NAZWA $2000.0` (projekt 6.8+ → blok `[TagPlusNodes]`; starszy `[Tag]` binarny DIAScreen 1.9
-   ignoruje). Tag sterownika: `diatag-gen` z `…\PLC\ST` → `diatag-set KAT plik.xml --link=Fp6`, adres elementu
-   `DIA_TAG@{Fp6}1.Default_Tag_Table.<zmienna>[.pole]` (Lua: `link.ReadBit("DIA_TAG@{Fp6}1.Default_Tag_Table.InStart")`).
+   ignoruje). Tag sterownika: `diatag-gen` z `…\PLC\ST` → `diatag-set KAT plik.xml --link=Plc1`, adres elementu
+   `DIA_TAG@{Plc1}1.Default_Tag_Table.<zmienna>[.pole]` (Lua: `link.ReadBit("DIA_TAG@{Plc1}1.Default_Tag_Table.InStart")`).
    Sprawdzone kompilacją: BOOL, pole struktury INT i tagi wewnętrzne – OK; nieznany tag = „Element address input error”.
    **Tylko jedno łącze DIA** na projekt (inne łącza w adresach DIA kończą się błędem). Po zmianie tagów zawsze `encode` + kompilacja.
    **Kilka łączy (sprawdzone kompilacją, DIAScreen 1.9):** tag wewnętrzny z `[TagPlusNodes]` może mieć `Addr` wskazujący PLC na **innym łączu**:
-   `{Rp120}1@M0` (bit), `{Rp120}1@D1000` (słowo), `{Rp120}1@D1020` (DINT, `DataType=DINT`), bit słowa `{Rp120}1@D1000.3`.
-   Nazwa łącza jest weryfikowana (`{Rpxx}…` = „Tag address error”); `{Rp120}D1000` i `D1000` bez łącza/stacji też są błędem. Element odwołuje się
-   do tagu po nazwie (`read=Rp120_InK0Ok`). Tak podpina się łącza poza blokiem DIA: `diatag-gen`/`diatag-set` tylko dla jednego łącza
-   (np. Fp6), pozostałe PLC jako nazwane tagi `Lacze_Zmienna` z adresem z `directaddress` XML (`diatag-gen` dla ich źródeł ST) +
-   `byteoffset/2` dla pól struktur. `tag-add`/`tag-import` przyjmują taki adres (typ `dint` w CSV = DINT; DINT, bit słowa `…@D1000.1` i bit słowa tagu wewnętrznego `$101.1` skompilowały się w projekcie FP6). Kompilacja nie sprawdza,
+   `{Plc2}1@M0` (bit), `{Plc2}1@D1000` (słowo), `{Plc2}1@D1020` (DINT, `DataType=DINT`), bit słowa `{Plc2}1@D1000.3`.
+   Nazwa łącza jest weryfikowana (`{Rpxx}…` = „Tag address error”); `{Plc2}D1000` i `D1000` bez łącza/stacji też są błędem. Element odwołuje się
+   do tagu po nazwie (`read=Plc2_Zmienna`). Tak podpina się łącza poza blokiem DIA: `diatag-gen`/`diatag-set` tylko dla jednego łącza
+   (np. Plc1), pozostałe PLC jako nazwane tagi `Lacze_Zmienna` z adresem z `directaddress` XML (`diatag-gen` dla ich źródeł ST) +
+   `byteoffset/2` dla pól struktur. `tag-add`/`tag-import` przyjmują taki adres (typ `dint` w CSV = DINT; DINT, bit słowa `…@D1000.1` i bit słowa tagu wewnętrznego `$101.1` skompilowały się w projekcie testowym). Kompilacja nie sprawdza,
    czy adres istnieje w sterowniku ani czy łącze jest właściwe – tylko składnię i nazwę łącza.
+   **Tagi ze struktur PLC (DIADesigner):** DIADesigner sam zapisuje plik symboli w `<projekt PLC>/DiaTag/<guid>.xml` – podaj go
+   wprost: `diatag-set KAT <projekt PLC>/DiaTag/<guid>.xml --link=LACZE` (bez `diatag-gen`). Adres pola struktury:
+   `DIA_TAG@{LACZE}1.<tabela>.<zmienna>.<pole>` (np. `DIA_TAG@{Plc}1.gTabela.Struktura.Pole`), bit słowa INT: `….<pole>.0`
+   (działa jako `WriteVar` przycisku Maintained – sprawdzone kompilacją). Po każdej przebudowie zmiennych w PLC (zmiana tabel,
+   przeniesienie do struktur) odśwież blok `[DIATag]` tym plikiem – stary blok daje setki „Element address input error”.
 12. **NETPLC:** przy zmianie nazwy albo IP łącza (`CommNameN`, `PLCIPN`) zmień też tabelę `NETPLC` w `sram_data.db` projektu
    (kolumny `LINKName`, `IP` = adres jako liczba bez znaku, np. 192.168.1.20 = 3232235796; po jednym wierszu na łącze Ethernet).
    Niezgodna tabela = DIAScreen wisi przy kompilacji. `info` i `tags` wypisują „UWAGA NETPLC”, gdy się rozchodzą.
@@ -126,6 +137,9 @@ Skróty kluczy: `text` (tekst, wszystkie stany), `desc`, `read`, `write`, `visib
    kopiuje też jego obrazy stanów i współrzędne obrazu – po `add` usuń z elementu pola `Picture*`/`PIB Name`, a `picture-set … --offset=N --fit` ustaw
    dla każdego stanu osobno (stany bez obrazu mają nie rysować nic przy `Style=32771` – zakładane, bez GUI nie sprawdzone wizualnie; kompilacja tego nie weryfikuje). Wstawiając element w środek listy licz długość elementu **po**
    ustawieniu obrazów (rośnie o ~7 linii na stan). Duży projekt (kilkaset elementów z obrazami stanów) kompiluje się ~10 min – `kompiluj.ps1` czeka do 30 min.
+   **Kopia elementu z nowym położeniem** (`add KAT EKRAN ZR:EL x= y= w= h=`) **nie przesuwa obrazów stanów** – `PictureCoordX/Y`
+   zostają ze źródła (obraz rysuje się w starym miejscu albo poza elementem). Po takiej kopii usuń pola obrazu (`PictureCoordX/Y`,
+   `PictureWidth/Height`, `PictureOffset`, `PIB Name`, `Picture Name`) albo ustaw je `set … PictureCoordX= PictureCoordY= --state=all`.
 
 ## Restyling (`styl.py`)
 `python styl.py all KAT --keep=OFF1,OFF2` = recolor (paleta granat/szary) -> round (RoundRadius) -> pictures (lampki, linie, przyciski) -> pills (zaokraglone przyciski + ikony Segoe zamiast napisow). Osobno: `recolor|round|pictures|pills KAT`, `render KAT EKRAN OUT.png` (podglad), `remove-screen KAT ID... [--force]` (odmawia, gdy ekran ma odwolania: GoTo/Base/SubScreenVar/Lua/T_ScreenType PLC).
@@ -146,13 +160,17 @@ Naśladuj styl istniejącego programu. Składnię funkcji (`mem.*`, `screen.*`, 
 `lua-api` – czyta dokumentację z zainstalowanego DIAScreen; nie zgaduj funkcji, których tam nie ma.
 - Lua w panelu to starsza wersja: bez operatora `//` (używaj `math.floor(a / b)`).
 - **Argument adresu w `link.*` musi być literałem tekstowym** (sprawdzone kompilacją 1.9: zmienna, pole tabeli, konkatenacja = „Element address input error”).
-  Tag nazwany (`"Hmi_Start"`, `"DIA_TAG@{Fp6}1.Default_Tag_Table.Mode"`) działa; pętli po liście tagów nie da się zrobić – rozwiń kod albo użyj closure z literałem.
+  Tag nazwany (`"Hmi_Start"`, `"DIA_TAG@{Plc1}1.Default_Tag_Table.Mode"`) działa; pętli po liście tagów nie da się zrobić – rozwiń kod albo użyj closure z literałem.
   Parametr wartości (`link.Write("Tag", zmienna)`) może być zmienną.
 - Funkcje `recipe.GetCurEnRcpGIndex()` / `GetCurEnRcpNoIndex()` zwracają **dwie wartości** (`ret, idx`):
   pisz `local _, g = recipe.GetCurEnRcpGIndex()`.
 - Zapis do receptury z Lua: `recipe.ChangeEnRcpGIndex(g)` i `ChangeEnRcpNoIndex(n)` wybierają grupę i wiersz,
   potem `SetEnRcpWord(idx, v)` i `SetEnRcpAscii(idx, tekst, dł)` (idx = słowo w wierszu 🔶). Na koniec przywróć poprzedni wybór.
 - Krótkie przyciski Momentary czytaj w pętli co ≤100 ms i zeruj bit po obsłużeniu.
+- Sprawdzenie połączenia z urządzeniem bez czytania tagów: `local s = tcp.Open(ip, port)` (gniazdo > 0 = połączono; -1/-101/-145 = błąd),
+  `tcp.GetStatus(s)` (1 = otwarte), zawsze `tcp.Close(s)` – panel ma najwyżej 8 gniazd. Funkcji ping nie ma. Przy wyłączonym
+  urządzeniu `tcp.Open` może blokować skrypt (czas nie sprawdzony) – sprawdzaj jedno urządzenie na wywołanie, stan zmieniaj po kilku
+  nieudanych próbach z rzędu. Port urządzenia sprawdź (np. 502 dla Modbus TCP).
 
 ## Ustalenia praktyczne (zmiana wyglądu, obrazy, teksty)
 - **Logowanie natywne (sprawdzone w symulacji 1.9):** zamiast pola hasła i `account.Login` w Lua – elementom (np. kafelkom kont) daj `Level=N`
@@ -172,6 +190,11 @@ Naśladuj styl istniejącego programu. Składnię funkcji (`mem.*`, `screen.*`, 
 - **Kolejność kluczy:** nie wstawiaj kluczy w dowolne miejsce elementu ani stanu – zły układ = DIAScreen nie otwiera
   projektu. Zmieniaj istniejące klucze; brakujące pola obrazu dopisuj tuż po `UsePictureCoord=` (tak robi `picture-set`).
 - **Puste teksty:** `@@u16 wTextLen0=""`; pusta wartość (`@@u16 KLUCZ=`) też oznacza pusty tekst.
+- **PowerShell a argumenty z `{…}`:** wywołanie `python dpa_tool.py … "write=DIA_TAG@{LACZE}1.…"` z PowerShell potrafi się wysypać
+  („Oczekiwano KLUCZ=WARTOSC: -encodedCommand”) – polecenia z adresami DIA uruchamiaj z bash (Git Bash) w pojedynczych cudzysłowach.
+- **Miejsca po przecinku (Numeric Display/Entry):** `DotNum` = liczba cyfr po przecinku, `IntNum` = przed; `MinValue`/`MaxValue`
+  w jednostkach wyświetlanych (np. `DotNum=1 MaxValue=800.0`). Skalowanie wartości to osobno `GainValue`/`OffsetValue` –
+  przy `GainValue=1.0` i `DotNum=1` wartość 1800 w sterowniku ma się pokazać jako 180.0 🔶 (nie sprawdzone na panelu).
 - **Nowa linia w tekście** przy edycji skryptem/regexem: zapisuj dosłownie `\r\n` (znaki `\` + litera) –
   prawdziwy znak CR/LF w linii psuje plik ekranu.
 - **Napis pod rysunkiem:** `FontAlign=66` (dół, środek) + `\r\n` na końcu tekstu podnosi napis nad dolną krawędź;
@@ -187,4 +210,4 @@ Naśladuj styl istniejącego programu. Składnię funkcji (`mem.*`, `screen.*`, 
 Sprawdzone na panelach AX-8 (`Version` 6.6.0–6.6.2). Inna wersja/panel: najpierw `verify`, potem otwarcie
 w DIAScreen. Szczegóły formatu (tylko przy rozwoju narzędzia): `FORMAT_DPA.md`, `README.md`.
 
-ALARMY: obsługiwane (`alarms`, `alarm-import`, `alarm-set`, `alarm-clear`; `ReadAlarmVar` jako tag DIA; sprawdzone kompilacją DIAScreen 1.9 na projekcie FP6: 41 definicji, Active Alarm List + Alarm History Table; jeden adres alarmów na projekt, kategorie tylko jako prefiks tekstu).
+ALARMY: obsługiwane (`alarms`, `alarm-import`, `alarm-set`, `alarm-clear`; `ReadAlarmVar` jako tag DIA; sprawdzone kompilacją DIAScreen 1.9 na projekcie testowym: 41 definicji, Active Alarm List + Alarm History Table; jeden adres alarmów na projekt, kategorie tylko jako prefiks tekstu).
